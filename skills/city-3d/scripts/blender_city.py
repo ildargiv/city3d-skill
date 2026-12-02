@@ -100,8 +100,20 @@ def args_after_dashes():
     return ap.parse_args(argv)
 
 
+NAMED = {
+    "white": (1.0, 1.0, 1.0), "black": (0.0, 0.0, 0.0),
+    "red": (0.8, 0.15, 0.15), "green": (0.25, 0.6, 0.25),
+    "blue": (0.2, 0.4, 0.8), "yellow": (0.9, 0.8, 0.2),
+    "grey": (0.5, 0.5, 0.5), "gray": (0.5, 0.5, 0.5),
+    "brown": (0.55, 0.35, 0.2), "beige": (0.85, 0.75, 0.55),
+}
+
+
 def hex_rgb(value):
-    v = (value or "").strip().lstrip("#")
+    v = (value or "").strip().lower()
+    if v in NAMED:
+        return NAMED[v]
+    v = v.lstrip("#")
     if len(v) == 3:
         v = "".join(c * 2 for c in v)
     if len(v) != 6:
@@ -152,9 +164,84 @@ def roof_height(b):
     return min(6.0, max(1.5, span * 0.25))
 
 
+def roof_geometry(bm, footprint, cx, cy, z, rh, kind):
+    """Add a pitched roof to the bmesh: ridge for gabled/skillion, pyramid otherwise."""
+    ring = [(x - cx, y - cy) for x, y in footprint]
+    if kind in ("gabled", "gable", "skillion"):
+        xs = [p[0] for p in ring]
+        ys = [p[1] for p in ring]
+        if max(xs) - min(xs) >= max(ys) - min(ys):
+            ridge = ((min(xs), (min(ys) + max(ys)) / 2),
+                     (max(xs), (min(ys) + max(ys)) / 2))
+        else:
+            ridge = (((min(xs) + max(xs)) / 2, min(ys)),
+                     ((min(xs) + max(xs)) / 2, max(ys)))
+        tips = [bm.verts.new((p[0], p[1], z + rh)) for p in ridge]
+        for i in range(len(ring)):
+            p, q = ring[i], ring[(i + 1) % len(ring)]
+            mid = ((p[0] + q[0]) / 2, (p[1] + q[1]) / 2)
+            d0 = math.hypot(mid[0] - ridge[0][0], mid[1] - ridge[0][1])
+            d1 = math.hypot(mid[0] - ridge[1][0], mid[1] - ridge[1][1])
+            tip = tips[0] if d0 <= d1 else tips[1]
+            f = bm.faces.new((bm.verts.new((p[0], p[1], z)),
+                              bm.verts.new((q[0], q[1], z)), tip))
+            f.material_index = 1
+    else:
+        tip = bm.verts.new((0.0, 0.0, z + rh))
+        for i in range(len(ring)):
+            p, q = ring[i], ring[(i + 1) % len(ring)]
+            f = bm.faces.new((bm.verts.new((p[0], p[1], z)),
+                              bm.verts.new((q[0], q[1], z)), tip))
+            f.material_index = 1
+
+
+def cut_holes(ob, cx, cy, holes, base, top):
+    """Cut courtyards out of the block with Boolean difference.
+
+    The cutter sticks out above and below the block: faces that sit exactly
+    in the same plane as the block's own faces make the solver leave the hole
+    closed."""
+    coll = ob.users_collection[0] if ob.users_collection else collection("Buildings")
+    mats = list(ob.data.materials)
+    for ring in holes:
+        bm = bmesh.new()
+        lo, hi = base - 1.0, top + 1.0
+        verts = [bm.verts.new((x - cx, y - cy, lo)) for x, y in ring]
+        try:
+            face = bm.faces.new(verts)
+        except ValueError:
+            bm.free()
+            continue
+        res = bmesh.ops.extrude_face_region(bm, geom=[face])
+        up = [e for e in res["geom"] if isinstance(e, bmesh.types.BMVert)]
+        bmesh.ops.translate(bm, verts=up, vec=(0, 0, hi - lo))
+        bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+        cutter = new_object("cut_hole", bm, coll)
+        cutter.location = (cx, cy, 0)
+        mod = ob.modifiers.new("hole", "BOOLEAN")
+        mod.operation = "DIFFERENCE"
+        mod.object = cutter
+        solvers = [i.identifier for i in mod.bl_rna.properties["solver"].enum_items]
+        if "EXACT" in solvers:
+            mod.solver = "EXACT"
+        bpy.context.view_layer.update()
+        ev = ob.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        cut = bpy.data.meshes.new_from_object(ev) if ev else None
+        ob.modifiers.remove(mod)
+        bpy.data.objects.remove(cutter)
+        if cut is None or not cut.polygons:
+            continue
+        cut.materials.clear()
+        for m in mats:
+            cut.materials.append(m)
+        old, ob.data = ob.data, cut
+        bpy.data.meshes.remove(old)
+
+
 def building_mesh(b, wall_mat, roof_mat):
     """Extrude the footprint; pitched roofs become a raised centre point."""
     cx, cy = b["x"], b["y"]
+    gz = float(b.get("ground_z", 0.0))
     base, top = b.get("base", 0.0), b["height"]
     rh = roof_height(b)
     wall_top = max(base + 0.5, top - rh)
@@ -176,19 +263,18 @@ def building_mesh(b, wall_mat, roof_mat):
     for f in bm.faces:
         f.material_index = 0
     if rh > 0 and top_faces:
-        poked = bmesh.ops.poke(bm, faces=top_faces)
-        for v in poked["verts"]:
-            v.co.z += rh
-        for f in poked["faces"]:
-            f.material_index = 1
+        bmesh.ops.delete(bm, geom=top_faces, context="FACES")
+        roof_geometry(bm, b["footprint"], cx, cy, wall_top, rh, b["roof"])
     elif top_faces:
         for f in top_faces:
             f.material_index = 1
     ob = new_object(f"B_{abs(b['id'])}" + ("r" if b["id"] < 0 else ""), bm,
                     collection("Buildings"))
-    ob.location = (cx, cy, 0)
+    ob.location = (cx, cy, gz)
     ob.data.materials.append(wall_mat)
     ob.data.materials.append(roof_mat)
+    if b.get("holes"):
+        cut_holes(ob, cx, cy, b["holes"], base, top + 0.5)
     for k in ("name", "address", "type", "levels", "height", "roof"):
         ob[k] = b.get(k) or ""
     ob["osm_id"] = b["id"]
@@ -196,9 +282,9 @@ def building_mesh(b, wall_mat, roof_mat):
     return ob
 
 
-def flat_polygon(name, pts, z, mat, coll):
+def flat_polygon(name, pts, z, mat, coll, z_fn=None):
     bm = bmesh.new()
-    verts = [bm.verts.new((x, y, z)) for x, y in pts]
+    verts = [bm.verts.new((x, y, (z_fn(x, y) if z_fn else 0.0) + z)) for x, y in pts]
     try:
         f = bm.faces.new(verts)
     except ValueError:
@@ -207,25 +293,56 @@ def flat_polygon(name, pts, z, mat, coll):
     bm.normal_update()
     if f.normal.z < 0:
         f.normal_flip()
+    if z_fn:
+        bmesh.ops.triangulate(bm, faces=bm.faces)
     ob = new_object(name, bm, coll)
     ob.data.materials.append(mat)
     return ob
 
 
-def road_mesh(roads, mat, coll, name="Roads", keep=lambda x, y: True):
+def holed_polygon(name, pts, z, mat, coll, holes):
+    """An area with a pond or an island in it. A single flat face cannot hold
+    a hole, so the area is a thin slab and the holes are cut with Booleans."""
+    bm = bmesh.new()
+    verts = [bm.verts.new((x, y, z - 0.02)) for x, y in pts]
+    try:
+        face = bm.faces.new(verts)
+    except ValueError:
+        bm.free()
+        return None
+    res = bmesh.ops.extrude_face_region(bm, geom=[face])
+    up = [e for e in res["geom"] if isinstance(e, bmesh.types.BMVert)]
+    bmesh.ops.translate(bm, verts=up, vec=(0, 0, 0.02))
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    ob = new_object(name, bm, coll)
+    ob.data.materials.append(mat)
+    cut_holes(ob, 0, 0, holes, z - 0.02, z)
+    return ob
+
+
+def road_mesh(roads, mat, coll, name="Roads", keep=lambda x, y: True, z_fn=None):
     bm = bmesh.new()
     for r in roads:
         line, w = r["line"], r["width"] / 2
         for (x1, y1), (x2, y2) in zip(line, line[1:]):
-            if not keep((x1 + x2) / 2, (y1 + y2) / 2):
+            mx, my = (x1 + x2) / 2, (y1 + y2) / 2
+            if not keep(mx, my):
                 continue
             dx, dy = x2 - x1, y2 - y1
             ln = math.hypot(dx, dy) or 1
             nx, ny = -dy / ln * w, dx / ln * w
-            z = 0.06 if r["kind"] in ("footway", "path", "cycleway") else 0.05
-            vs = [bm.verts.new(p) for p in ((x1 - nx, y1 - ny, z), (x2 - nx, y2 - ny, z),
-                                            (x2 + nx, y2 + ny, z), (x1 + nx, y1 + ny, z))]
-            bm.faces.new(vs)
+            off = 0.06 if r["kind"] in ("footway", "path", "cycleway") else 0.05
+            step = 15.0
+            nseg = max(1, int(math.ceil(ln / step)))
+            for i in range(nseg):
+                t0, t1 = i / nseg, (i + 1) / nseg
+                ax, ay = x1 + dx*t0, y1 + dy*t0
+                bx, by = x1 + dx*t1, y1 + dy*t1
+                z0 = (z_fn(ax, ay) if z_fn else 0.0) + off
+                z1 = (z_fn(bx, by) if z_fn else 0.0) + off
+                vs = [bm.verts.new(p) for p in ((ax - nx, ay - ny, z0), (bx - nx, by - ny, z1),
+                                                (bx + nx, by + ny, z1), (ax + nx, ay + ny, z0))]
+                bm.faces.new(vs)
     if not bm.faces:
         bm.free()
         return None
@@ -255,22 +372,87 @@ def trees(points, pal, coll, prefix="Tree"):
     me.materials.append(crown)
     for i, t in enumerate(points):
         ob = bpy.data.objects.new(f"{prefix}_{i}", me)
-        ob.location = (t["x"], t["y"], 0)
+        ob.location = (t["x"], t["y"], float(t.get("ground_z", 0.0)))
         s = t["height"] / 8.0
         ob.scale = (s, s, s)
         coll.objects.link(ob)
 
 
+def terrain_sampler(terrain):
+    if not terrain:
+        return lambda x, y: 0.0
+    tz = terrain["elevations"]
+    tcell = float(terrain["cell_m"])
+    tx0, ty0 = float(terrain["min_x"]), float(terrain["min_y"])
+    tcols, trows = int(terrain["cols"]), int(terrain["rows"])
+    def sample(x, y):
+        fx = (x - tx0) / tcell
+        fy = (y - ty0) / tcell
+        x0i = max(0, min(tcols - 2, int(math.floor(fx))))
+        y0i = max(0, min(trows - 2, int(math.floor(fy))))
+        txr = max(0.0, min(1.0, fx - x0i))
+        tyr = max(0.0, min(1.0, fy - y0i))
+        z00 = tz[y0i][x0i]; z10 = tz[y0i][x0i+1]
+        z01 = tz[y0i+1][x0i]; z11 = tz[y0i+1][x0i+1]
+        return (z00 + (z10-z00)*txr) * (1-tyr) + (z01 + (z11-z01)*txr) * tyr
+    return sample
+
+
+def terrain_tile_mesh(name, i, j, T, cell, sample, mat, coll):
+    """A ground tile subdivided to the terrain grid."""
+    x0, x1 = i*T, (i+1)*T
+    y0, y1 = j*T, (j+1)*T
+    # grid lines aligned to global cell so tile edges match
+    xs = [x0]
+    gx = math.ceil(x0 / cell) * cell
+    while gx < x1 - 1e-6:
+        xs.append(gx); gx += cell
+    xs.append(x1)
+    ys = [y0]
+    gy = math.ceil(y0 / cell) * cell
+    while gy < y1 - 1e-6:
+        ys.append(gy); gy += cell
+    ys.append(y1)
+    bm = bmesh.new()
+    grid = {}
+    for yi, y in enumerate(ys):
+        for xi, x in enumerate(xs):
+            grid[(xi, yi)] = bm.verts.new((x, y, sample(x, y)))
+    for yi in range(len(ys)-1):
+        for xi in range(len(xs)-1):
+            v00 = grid[(xi, yi)]; v10 = grid[(xi+1, yi)]
+            v01 = grid[(xi, yi+1)]; v11 = grid[(xi+1, yi+1)]
+            try:
+                bm.faces.new((v00, v10, v11, v01))
+            except ValueError:
+                pass
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    ob = new_object(name, bm, coll)
+    ob.data.materials.append(mat)
+    return ob
+
+
 def build(data, pal, tile=250.0):
     land = collection("Landscape")
     T = tile
+    terrain = data.get("terrain")
+    tsample = terrain_sampler(terrain)
+    tcell = float(terrain.get("cell_m", tile)) if terrain else tile
     key = lambda x, y: (math.floor(x / T), math.floor(y / T))
     centroid = lambda pts: (sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts))
     # every tile that holds something gets a ground square
-    used = {key(b["x"], b["y"]) for b in data["buildings"]}
-    used |= {key(*centroid(a["polygon"])) for a in data["areas"] if a["polygon"]}
-    used |= {key(*p) for r in data["roads"] for p in r["line"]}
-    used |= {key(t["x"], t["y"]) for t in data.get("trees", [])}
+    used = set()
+    for b in data["buildings"]:
+        for x, y in b["footprint"]:
+            used.add(key(x, y))
+    for a in data["areas"]:
+        for x, y in a["polygon"]:
+            used.add(key(x, y))
+    for r in data["roads"]:
+        for x, y in r["line"]:
+            used.add(key(x, y))
+    for t in data.get("trees", []):
+        used.add(key(t["x"], t["y"]))
     ground = material("ground", pal["ground"], pal["roughness"])
     road = material("road", pal["road"], pal["roughness"])
     for i, j in sorted(used):
@@ -278,17 +460,32 @@ def build(data, pal, tile=250.0):
         tc = bpy.data.collections.get(name) or bpy.data.collections.new(name)
         if tc.name not in land.children:
             land.children.link(tc)
-        flat_polygon(f"Ground_{i}_{j}", [(i * T, j * T), ((i + 1) * T, j * T),
-                                         ((i + 1) * T, (j + 1) * T), (i * T, (j + 1) * T)],
-                     0.0, ground, tc)
+        if terrain:
+            terrain_tile_mesh(f"Ground_{i}_{j}", i, j, T, tcell, tsample, ground, tc)
+        else:
+            flat_polygon(f"Ground_{i}_{j}", [(i * T, j * T), ((i + 1) * T, j * T),
+                                             ((i + 1) * T, (j + 1) * T), (i * T, (j + 1) * T)],
+                         0.0, ground, tc)
         for n, a in enumerate(data["areas"]):
             if len(a["polygon"]) >= 3 and key(*centroid(a["polygon"])) == (i, j):
-                z = {"water": 0.02, "park": 0.03}.get(a["kind"], 0.04)
-                flat_polygon(f"Area_{a['kind']}_{n}", a["polygon"], z,
-                             material(a["kind"], pal.get(a["kind"], pal["park"]),
-                                      pal["roughness"]), tc)
+                cxp, cyp = centroid(a["polygon"])
+                gz = tsample(cxp, cyp) if terrain else 0.0
+                off = {"water": 0.02, "park": 0.03}.get(a["kind"], 0.04)
+                mat = material(a["kind"], pal.get(a["kind"], pal["park"]), pal["roughness"])
+                if a.get("holes"):
+                    # keep holed areas flat for MVP (draping holes is complex)
+                    holed_polygon(f"Area_{a['kind']}_{n}", a["polygon"], gz + off, mat, tc,
+                                  a["holes"])
+                else:
+                    # water stays flat; other areas drape to terrain
+                    if a["kind"] == "water":
+                        flat_polygon(f"Area_{a['kind']}_{n}", a["polygon"], gz + off, mat, tc)
+                    else:
+                        flat_polygon(f"Area_{a['kind']}_{n}", a["polygon"], off, mat, tc,
+                                     z_fn=tsample if terrain else None)
         road_mesh(data["roads"], road, tc, f"Roads_{i}_{j}",
-                  keep=lambda x, y, ij=(i, j): key(x, y) == ij)
+                  keep=lambda x, y, ij=(i, j): key(x, y) == ij,
+                  z_fn=tsample if terrain else None)
         trees([t for t in data.get("trees", []) if key(t["x"], t["y"]) == (i, j)],
               pal, tc, f"Tree_{i}_{j}")
 
@@ -348,6 +545,16 @@ def point_in(pt, ring):
         if (y1 > y) != (y2 > y) and x < (x2 - x1) * (y - y1) / (y2 - y1) + x1:
             inside = not inside
     return inside
+
+
+def on_boundary(pt, ring):
+    x, y = pt
+    for (x1, y1), (x2, y2) in zip(ring, ring[1:] + ring[:1]):
+        cross = (x2 - x1) * (y - y1) - (y2 - y1) * (x - x1)
+        if abs(cross) < 1e-9 and min(x1, x2) - 1e-9 <= x <= max(x1, x2) + 1e-9 \
+           and min(y1, y2) - 1e-9 <= y <= max(y1, y2) + 1e-9:
+            return True
+    return False
 
 
 def obj_name(i):
@@ -442,13 +649,16 @@ def place_scans(data, root):
         fx = (min(p[0] for p in foot) + max(p[0] for p in foot)) / 2
         fy = (min(p[1] for p in foot) + max(p[1] for p in foot)) / 2
         off = cfg.get("offset", [0, 0, 0])
+        gz = float(b.get("ground_z", 0.0))
         for v in me.vertices:
             v.co = Vector(((v.co.x - cx) * k + fx + off[0], (v.co.y - cy) * k + fy + off[1],
-                           (v.co.z - zmin) * k + off[2]))
+                           (v.co.z - zmin) * k + off[2] + gz))
         # the old block and any building:part blocks standing inside it
         ring = b["footprint"]
         for p in data["buildings"]:
-            if p["id"] == bid or (p.get("part") and point_in((p["x"], p["y"]), ring)):
+            if p["id"] == bid or (p.get("part") and
+                                  all(point_in((x, y), ring) or on_boundary((x, y), ring)
+                                      for x, y in p["footprint"])):
                 old = bpy.data.objects.get(obj_name(p["id"]))
                 if old:
                     bpy.data.objects.remove(old)
@@ -480,7 +690,9 @@ def mark_sources(city_json, coverage):
     for b in data["buildings"]:
         owner = b
         if b.get("part"):  # parts share the record of the building they stand in
-            owner = next((w for w in whole if point_in((b["x"], b["y"]), w["footprint"])), b)
+            owner = next((w for w in whole
+                          if all(point_in((x, y), w["footprint"]) or on_boundary((x, y), w["footprint"])
+                                 for x, y in b["footprint"])), b)
         c = cov.get(str(owner["id"]))
         ob = bpy.data.objects.get(obj_name(b["id"]))
         if not (c and ob):

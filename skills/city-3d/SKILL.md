@@ -78,6 +78,11 @@ everything in it, and put the centre between the landmarks. A big area that
 openstreetmap.org refuses to export in one go can be exported in pieces and
 passed together: `osm2city.py part1.osm part2.osm ...` merges them.
 
+Multipolygon relations are read whole, inner rings included: a block with a
+courtyard keeps the courtyard as a hole. The preview and `city.obj` show the
+yard and its inner walls, `blender_city.py` cuts it with a Boolean, and parks
+and water keep their inner rings too (a pond in a park, an island in water).
+
 Fix the city origin on the first build and never change it: one landmark
 for the whole city, passed as `--origin LAT,LON` (ask the user which; the
 first project uses its main tower). Every later build reuses the origin
@@ -105,10 +110,27 @@ stay identical and new ones are added. In Unreal, import the tiles with
 World Partition.
 
 Show it: `city/index.html` (written next to `city.json`, with the data also in
-`city.js`) opens with a double click, no server needed. It has a Realistic /
+`city.js`) opens with a double click, no server needed. Three.js is bundled in
+`scripts/vendor/`, so the 3D view works with no internet; only the webfont is
+fetched online and falls back to system fonts otherwise. It has a Realistic /
 Cartoon switch, windows drawn per storey, pitched roofs, and a card per
 building. After `house_folders.py init` (step 5) the card also links to the
 building's folder ("Open building folder").
+
+### Terrain / relief (optional)
+
+For real terrain, download a DEM and pass it to the city build. Copernicus
+GLO-30 works without an account and covers most of the world:
+
+```bash
+python3 scripts/fetch_dem.py city/city.json --out city/terrain.json --cell 20
+python3 scripts/osm2city.py map.json --origin LAT,LON --terrain city/terrain.json --out city/
+```
+
+`city.json` gets a `terrain` grid and `ground_z` for buildings/trees. Blender
+drapes the landscape and places objects on it; without `terrain` the map stays
+flat (backward compatible). Check the elevation range — 30 m DEM can be noisy
+on flat city centres; smooth or replace with a local ЦМР if needed.
 
 ## 3. Blender scene and export
 

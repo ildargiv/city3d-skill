@@ -1,13 +1,14 @@
 # city3d: настоящий город в 3D
 
-[![tests](https://github.com/ildargiv/city3d-skill/actions/workflows/tests.yml/badge.svg)](https://github.com/ildargiv/city3d-skill/actions/workflows/tests.yml) [![license](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/ildargiv/city3d-skill/blob/main/LICENSE) [![release](https://img.shields.io/github/v/release/ildargiv/city3d-skill?label=release)](https://github.com/ildargiv/city3d-skill/releases/latest) [![Claude Code skill](https://img.shields.io/badge/Claude%20Code-skill-D97757)](https://claude.com/claude-code)
+[![tests](https://github.com/ildargiv/city3d-skill/actions/workflows/tests.yml/badge.svg)](https://github.com/ildargiv/city3d-skill/actions/workflows/tests.yml) [![license](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/ildargiv/city3d-skill/blob/main/LICENSE) [![release](https://img.shields.io/github/v/release/ildargiv/city3d-skill?label=release)](https://github.com/ildargiv/city3d-skill/releases/latest)
 
 [English](README.md) · **Русский**
 
-Скил для Claude Code, который строит настоящий город в 3D: универсальную
-реалистичную карту, на базе которой делаются другие проекты. Каждый дом
-получается отдельной моделью на своём месте и знает своё название и адрес.
-Ландшафт общий и растёт квадратами по мере расширения карты.
+Агентный скилл для построения настоящего города в 3D: универсальная
+реалистичная карта, на базе которой делаются другие проекты. Работает с
+кодинг-агентами, в том числе Claude Code и OpenCode. Каждый дом получается
+отдельной моделью на своём месте и знает своё название и адрес. Ландшафт общий
+и растёт квадратами по мере расширения карты.
 
 На одной карте можно сделать многое:
 - игры (Unreal, Godot, Unity);
@@ -59,14 +60,38 @@ blender -b -P blender_city.py -- city/city.json --scans дома/ --out build/
 
 ![Список съёмки](docs/shotlist.png)
 
+## Рельеф / DEM
+
+Базовая карта может включать реальный рельеф. `fetch_dem.py` скачивает Copernicus
+GLO-30 и строит сетку высот; `osm2city.py --terrain` записывает `ground_z` в
+`city.json`, а `blender_city.py` драпирует ландшафт и ставит здания/деревья/дороги
+по высоте.
+
+<p align="center">
+  <img src="docs/terrain_overview.png" width="49%" alt="Йошкар-Ола с рельефом DEM">
+  <img src="docs/terrain_side.png" width="49%" alt="Вид сбоку на рельеф">
+</p>
+<p align="center"><sub>Набережная Брюгге с рельефом Copernicus GLO-30 (MVP, сглаженный).</sub></p>
+
+```bash
+python3 scripts/fetch_dem.py city/city.json --out city/terrain.json --cell 20
+python3 scripts/osm2city.py map.osm --origin LAT,LON --terrain city/terrain.json --out city/
+blender -b -P scripts/blender_city.py -- city/city.json --out build/
+```
+
 ## Установка
 
-В Claude Code:
+### Claude Code
 
 ```
 /plugin marketplace add ildargiv/city3d-skill
 /plugin install city3d@city3d
 ```
+
+### OpenCode / другие агенты
+
+Клонируйте или скопируйте репозиторий и подключите скилл агенту (для OpenCode
+— чтобы `skills/city-3d/SKILL.md` был доступен).
 
 Потом просто напишите: «Сделай в 3D район вокруг ... радиусом 300 м».
 
@@ -128,6 +153,7 @@ blender -b -P blender_city.py -- city/city.json --scans дома/ --out build/
 |---|---|
 | `fetch_osm.py` | выгружает OSM по точке и радиусу (Overpass) |
 | `osm2city.py` | из OSM делает `buildings.csv`, `city.json` и `city.obj` |
+| `fetch_dem.py` | скачивает/сэмплирует DEM-рельеф (Copernicus GLO-30) в `terrain.json` |
 | `preview.html` | 3D-просмотр в браузере: два стиля, окна, крыши, карточка дома со ссылкой на его папку |
 | `blender_city.py` | сцена в Blender: дома отдельными объектами, единый ландшафт, экспорт `.glb` |
 | `shotlist.py` | список съёмки: что доснять и в каком порядке |
